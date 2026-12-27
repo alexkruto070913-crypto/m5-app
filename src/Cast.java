@@ -11,11 +11,15 @@ import android.media.ImageReader;
 import android.media.projection.*;
 import android.os.*;
 import android.util.DisplayMetrics;
-import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
 import java.util.*;
 
 public class Cast extends Service {
+    static int quality = 45, zoom = 10, shift = 50, shutter = 87, rot = 3;   // поворот: 0, 90, 180, 270
+    static boolean running;
+    static String status = "";
+    static Bitmap last;
+
     static UUID id(String n) { return UUID.fromString("6e40000" + n + "-b5a3-f393-e0a9-e50e24dcca9e"); }
     final Handler h = new Handler(Looper.getMainLooper());
     final ArrayDeque<byte[]> queue = new ArrayDeque<>();
@@ -24,10 +28,11 @@ public class Cast extends Service {
     BluetoothGatt gatt;
     BluetoothGattCharacteristic rx;
     BluetoothLeScanner scanner;
-    boolean ready, waiting;
-    long sent;
-
-    void toast(String s) { h.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show()); }
+    boolean ready, waiting, video;
+    long sent, recStart, recSent;
+    boolean gallery, galDirty;
+    int item;
+    final List<long[]> items = new ArrayList<>();
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -45,19 +50,21 @@ public class Cast extends Service {
             @Override public void onStop() { stopSelf(); }
         }, h);
         DisplayMetrics d = getResources().getDisplayMetrics();
-        int w = d.widthPixels / 4, ht = d.heightPixels / 4;
+        int w = d.widthPixels / 3, ht = d.heightPixels / 3;
         reader = ImageReader.newInstance(w, ht, PixelFormat.RGBA_8888, 2);
         proj.createVirtualDisplay("m5", w, ht, d.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, h);
+        running = true;
         scan();
         h.post(tick);
         return START_NOT_STICKY;
     }
 
     void scan() {
-        scanner = getSystemService(BluetoothManager.class).getAdapter().getBluetoothLeScanner();
-        if (scanner == null) { toast("Включите Bluetooth"); stopSelf(); return; }
-        toast("Ищу M5Cam...");
+        BluetoothAdapter a = getSystemService(BluetoothManager.class).getAdapter();
+        scanner = a.getBluetoothLeScanner();
+        if (scanner == null) { status = "Включите Bluetooth"; return; }
+        status = "Ищу M5Cam...";
         scanner.startScan(Collections.singletonList(new ScanFilter.Builder().setDeviceName("M5Cam").build()),
                 new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), found);
     }
@@ -70,13 +77,83 @@ public class Cast extends Service {
         }
     };
 
-    final BluetoothGattCallback events = new BluetoothGattCallback() {
-        @Override public void onConnectionStateChange(BluetoothGatt g, int status, int state) {
-            if (state == BluetoothProfile.STATE_CONNECTED) g.requestMtu(247);
-            else if (state == BluetoothProfile.STATE_DISCONNECTED) { toast("Стик отключился"); h.post(() -> stopSelf()); }
+    // стик отключился: закрываем и ищем снова
+    void lost() {
+        ready = false;
+        waiting = false;
+        queue.clear();
+        if (gatt != null) gatt.close();
+        gatt = null;
+        if (running) h.postDelayed(() -> { if (running && gatt == null) scan(); }, 1500);
+    }
+
+    void command(String s) {
+        if (s.equals("OK")) waiting = false;
+        else if (s.startsWith("M:")) {
+            video = s.equals("M:2");
+            recStart = 0;
+            gallery = s.equals("M:3");
+            if (gallery) loadGallery();
         }
-        @Override public void onMtuChanged(BluetoothGatt g, int mtu, int status) { g.discoverServices(); }
-        @Override public void onServicesDiscovered(BluetoothGatt g, int status) {
+        else if (s.startsWith("J:")) quality = Integer.parseInt(s.substring(2));
+        else if (s.equals("NEXT") && !items.isEmpty()) { item = (item + 1) % items.size(); galDirty = true; }
+        else if (s.equals("SHOT") && Tap.inst != null) {
+            Tap.inst.shutter(shutter);
+            if (video) {
+                recStart = recStart == 0 ? SystemClock.elapsedRealtime() : 0;
+                recSent = 0;
+                if (recStart == 0) send("S--;1;0;0");
+            }
+        }
+    }
+
+    // 30 последних фото и видео телефона
+    void loadGallery() {
+        items.clear();
+        item = 0;
+        try (android.database.Cursor c = getContentResolver().query(
+                android.provider.MediaStore.Files.getContentUri("external"),
+                new String[]{"_id", "media_type"}, "media_type IN (1,3)", null, "date_added DESC")) {
+            while (c != null && c.moveToNext() && items.size() < 30)
+                items.add(new long[]{c.getLong(0), c.getInt(1)});
+        }
+        if (items.isEmpty()) send("LNO FILES / NO ACCESS");
+        galDirty = true;
+    }
+
+    Bitmap thumb() {
+        long[] it = items.get(item);
+        boolean vid = it[1] == 3;
+        send("L" + (item + 1) + "/" + items.size() + (vid ? " VIDEO" : " PHOTO"));
+        if (Build.VERSION.SDK_INT < 29) return null;
+        android.net.Uri base = vid ? android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        try {
+            Bitmap t = getContentResolver().loadThumbnail(
+                    android.content.ContentUris.withAppendedId(base, it[0]), new android.util.Size(320, 180), null);
+            Bitmap out = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888);
+            float k = Math.min(160f / t.getWidth(), 90f / t.getHeight());
+            float w = t.getWidth() * k, ht = t.getHeight() * k;
+            new Canvas(out).drawBitmap(t, null,
+                    new RectF((160 - w) / 2, (90 - ht) / 2, (160 + w) / 2, (90 + ht) / 2), null);
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    void send(String s) {
+        queue.add(s.getBytes());
+        if (queue.size() == 1) next();
+    }
+
+    final BluetoothGattCallback events = new BluetoothGattCallback() {
+        @Override public void onConnectionStateChange(BluetoothGatt g, int st, int state) {
+            if (state == BluetoothProfile.STATE_CONNECTED) g.requestMtu(247);
+            else if (state == BluetoothProfile.STATE_DISCONNECTED) h.post(() -> lost());
+        }
+        @Override public void onMtuChanged(BluetoothGatt g, int mtu, int st) { g.discoverServices(); }
+        @Override public void onServicesDiscovered(BluetoothGatt g, int st) {
             BluetoothGattService s = g.getService(id("1"));
             if (s == null) return;
             rx = s.getCharacteristic(id("2"));
@@ -87,13 +164,14 @@ public class Cast extends Service {
             c.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
             g.writeDescriptor(c);
         }
-        @Override public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
-            h.post(() -> { ready = true; toast("Подключено. Откройте камеру"); });
+        @Override public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int st) {
+            h.post(() -> { ready = true; status = "Подключено. Откройте камеру"; });
         }
         @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-            if ("OK".equals(new String(c.getValue()))) h.post(() -> waiting = false);
+            String s = new String(c.getValue());
+            h.post(() -> command(s));
         }
-        @Override public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+        @Override public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int st) {
             h.post(() -> next());
         }
     };
@@ -107,13 +185,26 @@ public class Cast extends Service {
 
     final Runnable tick = new Runnable() {
         @Override public void run() {
-            frame();
-            h.postDelayed(this, 120);
+            long now = SystemClock.elapsedRealtime();
+            if (ready && queue.isEmpty()) {
+                if (recStart != 0 && now - recSent > 1000) {
+                    recSent = now;
+                    send("S--;1;1;" + (now - recStart) / 1000);
+                } else frame();
+            }
+            h.postDelayed(this, 80);
         }
     };
 
     void frame() {
-        if (!ready || !queue.isEmpty() || (waiting && SystemClock.elapsedRealtime() - sent < 1500)) return;
+        if (waiting && SystemClock.elapsedRealtime() - sent < 1500) return;
+        if (gallery) {
+            if (!galDirty || items.isEmpty()) return;
+            galDirty = false;
+            Bitmap t = thumb();
+            if (t != null) { last = t; push(); }
+            return;
+        }
         Image img = reader.acquireLatestImage();
         if (img == null) return;
         Image.Plane pl = img.getPlanes()[0];
@@ -121,12 +212,22 @@ public class Cast extends Service {
         Bitmap full = Bitmap.createBitmap(pl.getRowStride() / pl.getPixelStride(), ht, Bitmap.Config.ARGB_8888);
         full.copyPixelsFromBuffer(pl.getBuffer());
         img.close();
-        // середина экрана в формате 16:9
-        int cw = w, ch = w * 9 / 16;
-        if (ch > ht) { ch = ht; cw = ht * 16 / 9; }
-        Bitmap crop = Bitmap.createBitmap(full, (w - cw) / 2, (ht - ch) / 2, cw, ch);
+        Matrix m = new Matrix();
+        m.postRotate(rot * 90);
+        full = Bitmap.createBitmap(full, 0, 0, w, ht, m, true);
+        w = full.getWidth();
+        ht = full.getHeight();
+        int cw = w * 10 / zoom, ch = cw * 9 / 16;
+        if (ch > ht) { ch = ht * 10 / zoom; cw = ch * 16 / 9; }
+        Bitmap crop = Bitmap.createBitmap(full, (w - cw) / 2, (ht - ch) * shift / 100, cw, ch);
+        last = Bitmap.createScaledBitmap(crop, 160, 90, true);
+        push();
+    }
+
+    void push() {
+        boolean idle = queue.isEmpty();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Bitmap.createScaledBitmap(crop, 160, 90, true).compress(Bitmap.CompressFormat.JPEG, 40, out);
+        last.compress(Bitmap.CompressFormat.JPEG, quality, out);
         byte[] b = out.toByteArray();
         if (b.length > 9000) return;
         queue.add(new byte[]{'F', (byte) b.length, (byte) (b.length >> 8)});
@@ -139,11 +240,13 @@ public class Cast extends Service {
         }
         waiting = true;
         sent = SystemClock.elapsedRealtime();
-        next();
+        if (idle) next();
     }
 
     @Override public void onDestroy() {
-        h.removeCallbacks(tick);
+        running = false;
+        last = null;
+        h.removeCallbacksAndMessages(null);
         if (scanner != null) try { scanner.stopScan(found); } catch (Exception ignored) {}
         if (gatt != null) gatt.close();
         if (proj != null) proj.stop();
